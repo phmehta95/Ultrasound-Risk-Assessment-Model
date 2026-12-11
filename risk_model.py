@@ -12,7 +12,7 @@ import arviz as az
 
 #Load the Excel spreadsheet with scanner info 
 filepath = "021126_US_BH.xlsx"
-df = pd.read_excel(filepath, sheet_name="BH_US")
+df = pd.read_excel(filepath, sheet_name="Risk")
 
 #Timestamp to calculate todays date
 today = pd.Timestamp.today().normalize() 
@@ -26,8 +26,9 @@ date_cols = [
     "Installation Date",
     "Battery Last Replaced",
     "Battery Last Checked",
-    "Support Level"
 ]
+
+
 #Conversion into NaT (Not A Time) so it doesn't throw an error and mess up dataframe
 for col in date_cols:
     df[col] = pd.to_datetime(df[col], errors="coerce")
@@ -78,16 +79,39 @@ processed_df["Days_Since_Battery_Checked"] = (
 #Support level (with strings cleaned)
 processed_df["Support_Level"] = df["Support Level"].astype(str).str.strip()
 
+#Conversion into years for years since last ppm and also age means that the priors will make more sense (won't be tiny little fractions)
+processed_df["Years_Since_Last_PPM"] = (processed_df["Days_Since_Last_PPM"] / 365.25)
+processed_df["Years_Since_Installation"] = processed_df["Days_Since_Installation"] / 365.25
+
+#2. #Add definitions here which could impact risk - priors, support level definitions
+#Each prior impacts the probability of nudging towards risk
+#The risk probability is defined in terms of log-odds
+priors = {
+    "Intercept": bmb.Prior("Normal", mu=-1.0, sigma=1.5),
+    # ~0.18 log-odds increase per year since scanner installation (~1.46 over 8 years)
+    "Years_Since_Installation": bmb.Prior("Normal", mu=0.18, sigma=0.25),
+    # ~0.75 log-odds increase per year since last PPM
+    "Years_Since_Last_PPM": bmb.Prior("Normal", mu=0.75, sigma=0.50),
+    # Strong prior (small sigma = 0.35)
+    "Sup_InHouse_KPI": bmb.Prior("Normal", mu=0.8, sigma=0.35),
+    # Medium prior (medium sigma = 0.75)
+    "Sup_PPM_ExtRepairs_KPI": bmb.Prior("Normal", mu=0.8, sigma=0.75),
+    # Weak prior (large sigma = 1.50 -> greater uncertainty on effect size)
+    "Sup_Full_External": bmb.Prior("Normal", mu=0.8, sigma=1.50),
+}
+
 #Define support levels to help produce risk flag 
 low_risk_support = {
     "Full In-House Support (On KPI) <DASH>",
     "Full External Contract",
+    "In-House PPM + External Repairs (On KPI) <P> <DASH>"
 }
 high_risk_support = {
     "Repairs/EST Only (No PPM)",
+    "No Clinical Engineering Support",
 }
 
-
+#Map low and high risk support to the support levels defined above
 def map_support_tier(val):
     if val in low_risk_support:
         return "Lower_Risk_Support"
@@ -100,29 +124,37 @@ processed_df["Support_Tier"] = processed_df["Support_Level"].apply(
     map_support_tier
 )
 
+# Create the three binary support indicator columns - takes Support Level column and goes through and puts 0 or 1 depending on the level of support
+s = processed_df["Support_Level"]
+processed_df["Sup_InHouse_KPI"] = (s == "Full In-House Support (On KPI) <DASH>").astype(int)
+processed_df["Sup_PPM_ExtRepairs_KPI"] = (s == "In-House PPM + External Repairs (On KPI) <P> <DASH>").astype(int)
+processed_df["Sup_Full_External"] = (s == "Full External Contract").astype(int)
+
+
+#3. Create the risk flag - strict binary (1 = QA is a priority, 0 = Stable)
+processed_df["Risk_Flag"] = (
+    (processed_df["Years_Since_Installation"] > 8 ) #Risk flag = 1 if number of days since installation is greater than 8 years
+    | (processed_df["Years_Since_Last_PPM"] > 1) #Risk flag = 1 for greater than a year since last PPM
+    |    (processed_df["Support_Tier"] == "Higher_Risk_Support") #Risk flag = 1 for Higher Risk Support Tiers
+).astype(int)
+
 # Save processed DataFrame to new Excel file
 processed_df.to_excel("model_input_metrics.xlsx", index=False)
 
 
-#2. Create the risk flag - strict binary (1 = QA is a priority, 0 = Stable)
-processed_df["Risk_Flag"] = (
-    (processed_df["Days_Since_Installation"] > 2920 ) #Risk flag = 1 if number of days since installation is greater than 8 years
-    | (processed_df["Days_Since_Last_PPM"] > 365) #Risk flag = 1 for greater than a year since last PPM
-    |   (processed_df["Support_Level"] == "Repairs Only") #Risk flag = 1 for Support Level - Repairs Only
-    |       (processed_df["Support_Tier"] == "Higher_Risk_Support")
-).astype(int)
-
 #Remove rows containing missing information
 model_data = processed_df.dropna(
-subset=["Days_Since_Installation", "Days_Since_Last_PPM", "Support_Level", "Risk_Flag"]
+subset=["Years_Since_Installation", "Years_Since_Last_PPM", "Sup_InHouse_KPI", "Sup_PPM_ExtRepairs_KPI", "Sup_Full_External", "Risk_Flag"]
 )
 #print(processed_df["Risk_Flag"].value_counts())
 
-#3. Define the Bayesian Model using Bambi
+
+#4. Define the Bayesian Model using Bambi
 model = bmb.Model(
-    formula = "Risk_Flag ~ Days_Since_Installation + Days_Since_Last_PPM + Support_Level",
+    formula = "Risk_Flag ~ Years_Since_Installation + Years_Since_Last_PPM + Sup_InHouse_KPI + Sup_PPM_ExtRepairs_KPI + Sup_Full_External",
     data = model_data,
     family = "bernoulli",
+    priors=priors
 )
 #Specify draws (how many data points to sample), chains (how many starting points), tune (number of trial run steps) and target_accept (length of steps to take)
 risk_data = model.fit(draws=2000, tune=1000, chains=4, target_accept=0.9)
@@ -136,9 +168,9 @@ model_data["Predicted_Risk_Probability"] = pred_prob.mean(
     dim=["chain", "draw"]
 ).values
 
-# 4. Sort probability of scanner failure from high to low
+# 5. Sort probability of scanner failure from high to low
 prioritized_scanners = model_data.sort_values(
     by="Predicted_Risk_Probability", ascending=False
 )
-# 5. Save to excel file 
+# 6. Save to excel file 
 prioritized_scanners.to_excel("ultrasound_qa_priorities.xlsx",index=False)
