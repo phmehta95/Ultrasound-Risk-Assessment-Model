@@ -3,6 +3,7 @@ import pandas as pd
 import bambi as bmb
 import numpy as np
 import arviz as az
+import matplotlib.pyplot as plt
 
 
 
@@ -79,6 +80,11 @@ processed_df["Days_Since_Battery_Checked"] = (
 #Support level (with strings cleaned)
 processed_df["Support_Level"] = df["Support Level"].astype(str).str.strip()
 
+#Unit price (to determine high end, middle end and low end scanners so risk can be assigned)
+processed_df["Unit_Cost"] = pd.to_numeric(df["Unit Price"], errors="coerce")
+
+
+
 #Conversion into years for years since last ppm and also age means that the priors will make more sense (won't be tiny little fractions)
 processed_df["Years_Since_Last_PPM"] = (processed_df["Days_Since_Last_PPM"] / 365.25)
 processed_df["Years_Since_Installation"] = processed_df["Days_Since_Installation"] / 365.25
@@ -98,8 +104,12 @@ priors = {
     "Sup_PPM_ExtRepairs_KPI": bmb.Prior("Normal", mu=0.8, sigma=0.75),
     # Weak prior (large sigma = 1.50 -> greater uncertainty on effect size)
     "Sup_Full_External": bmb.Prior("Normal", mu=0.8, sigma=1.50),
+    "Unit_Cost": bmb.Prior("Normal", mu=0.0, sigma=0.075),
+    #Neutral starting priors for mid and high end scanners - the data itself will determine the cost
+    "Tier_Mid_End": bmb.Prior("Normal", mu=0.0, sigma=0.75),
+    "Tier_High_End": bmb.Prior("Normal", mu=0.0, sigma=0.75),
 }
-
+###############Tier categorisation for different variables###############
 #Define support levels to help produce risk flag 
 low_risk_support = {
     "Full In-House Support (On KPI) <DASH>",
@@ -111,6 +121,19 @@ high_risk_support = {
     "No Clinical Engineering Support",
 }
 
+#Tier categorisation for scanner unit price
+def map_cost_tier(val):
+    if pd.isna(val):
+        return np.nan
+    elif val <=32000:
+        return "Low_End"
+    elif val <=60000:
+        return "Mid_End"
+    else:
+        return "High_End"    
+    
+processed_df["Scanner_Tier"] = processed_df["Unit_Cost"].apply(map_cost_tier)
+processed_df["Unit_Cost"] = processed_df["Unit_Cost"] / 1000.0
 #Map low and high risk support to the support levels defined above
 def map_support_tier(val):
     if val in low_risk_support:
@@ -119,10 +142,8 @@ def map_support_tier(val):
         return "Higher_Risk_Support"
     else:
         return np.nan
+processed_df["Support_Tier"] = processed_df["Support_Level"].apply(map_support_tier)
 
-processed_df["Support_Tier"] = processed_df["Support_Level"].apply(
-    map_support_tier
-)
 
 # Create the three binary support indicator columns - takes Support Level column and goes through and puts 0 or 1 depending on the level of support
 s = processed_df["Support_Level"]
@@ -130,6 +151,11 @@ processed_df["Sup_InHouse_KPI"] = (s == "Full In-House Support (On KPI) <DASH>")
 processed_df["Sup_PPM_ExtRepairs_KPI"] = (s == "In-House PPM + External Repairs (On KPI) <P> <DASH>").astype(int)
 processed_df["Sup_Full_External"] = (s == "Full External Contract").astype(int)
 
+
+## Create the three binary cost indicator columns - takes Cost Level column and goes through and puts 0 or 1 depending on the level of support
+processed_df["Tier_Low_End"] = (processed_df["Scanner_Tier"] == "Low_End").astype(int) 
+processed_df["Tier_Mid_End"] = (processed_df["Scanner_Tier"] == "Mid_End").astype(int)
+processed_df["Tier_High_End"] = (processed_df["Scanner_Tier"] == "High_End").astype(int)
 
 #3. Create the risk flag - strict binary (1 = QA is a priority, 0 = Stable)
 processed_df["Risk_Flag"] = (
@@ -144,14 +170,14 @@ processed_df.to_excel("model_input_metrics.xlsx", index=False)
 
 #Remove rows containing missing information
 model_data = processed_df.dropna(
-subset=["Years_Since_Installation", "Years_Since_Last_PPM", "Sup_InHouse_KPI", "Sup_PPM_ExtRepairs_KPI", "Sup_Full_External", "Risk_Flag"]
+subset=["Years_Since_Installation", "Years_Since_Last_PPM", "Sup_InHouse_KPI", "Sup_PPM_ExtRepairs_KPI", "Sup_Full_External", "Unit_Cost", "Tier_Mid_End", "Tier_High_End", "Risk_Flag"]
 )
 #print(processed_df["Risk_Flag"].value_counts())
 
 
 #4. Define the Bayesian Model using Bambi
 model = bmb.Model(
-    formula = "Risk_Flag ~ Years_Since_Installation + Years_Since_Last_PPM + Sup_InHouse_KPI + Sup_PPM_ExtRepairs_KPI + Sup_Full_External",
+    formula = "Risk_Flag ~ Years_Since_Installation + Years_Since_Last_PPM + Sup_InHouse_KPI + Sup_PPM_ExtRepairs_KPI + Sup_Full_External + Unit_Cost + Tier_Mid_End + Tier_High_End", 
     data = model_data,
     family = "bernoulli",
     priors=priors
@@ -174,3 +200,25 @@ prioritized_scanners = model_data.sort_values(
 )
 # 6. Save to excel file 
 prioritized_scanners.to_excel("ultrasound_qa_priorities.xlsx",index=False)
+
+
+#########Plots###########
+#Plotting how unit price impacts probability of scanner breakdown
+p = bmb.interpret.plot_predictions(
+    model,
+    risk_data,
+    conditional="Unit_Cost",
+    prob=0.94,
+)
+
+
+print(model)
+
+#ax = plt.gca()
+#ax.set_xlabel("unit_cost (thousands)")
+#ax.set_ylabel("Posterior Predictive Probability")
+#ax.set_title("unit_cost vs. Posterior Predictive Probability (94% HDI)")
+
+#plt.tight_layout()
+#plt.savefig("unit_cost_vs_posterior_prob.png", dpi=150)
+#plt.show()
